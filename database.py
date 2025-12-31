@@ -90,6 +90,12 @@ def get_test_by_name(test_name):
     """Get complete test details by name"""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
+    
+    # Get column names FIRST
+    cursor.execute("PRAGMA table_info(tests)")
+    columns = [col[1] for col in cursor.fetchall()]
+    
+    # Then get the data
     cursor.execute("SELECT * FROM tests WHERE name = ?", (test_name,))
     row = cursor.fetchone()
     conn.close()
@@ -108,11 +114,6 @@ def get_test_by_name(test_name):
                 return default
         except:
             return default
-    
-    # Get column names
-    cursor = conn.cursor()
-    cursor.execute("PRAGMA table_info(tests)")
-    columns = [col[1] for col in cursor.fetchall()]
     
     # Create dict with column names
     row_dict = dict(zip(columns, row))

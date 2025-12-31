@@ -1,8 +1,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 from database import get_all_tests, get_test_by_name, check_calibration_status
-from database import update_blank_calibration, update_standard_calibration
-import water_rgb
+from sequential_executor import TestExecutor
 
 # Colors
 BG = "#f3f4f6"
@@ -17,8 +16,8 @@ BTN = "#e5e7eb"
 
 def show_test_panel_1(app_instance):
     """
-    Test Panel 1: For running Blank and Standard calibrations
-    Uses SEQUENTIAL EXECUTION based on test configuration
+    Test Panel 1: Calibration Panel (Blank & Standard)
+    Uses shared sequential execution pipeline
     """
     app_instance.clear_window()
     
@@ -171,102 +170,80 @@ def show_test_panel_1(app_instance):
             tube['result'].config(text='', fg=TEXT)
     
     def run_calibrations():
-        """Run calibrations sequentially based on test configuration"""
-        has_calibrations = False
+        """Run calibrations using shared executor"""
         
-        # First, validate all tubes
-        for tube in tube_widgets:
-            test_name = tube['test'].get()
-            sample_type = tube['sample'].get()
-            
-            if test_name and sample_type and sample_type != "Already Calibrated":
-                has_calibrations = True
-                
-                if sample_type == "Standard":
-                    calibration_status = check_calibration_status(test_name)
-                    if not calibration_status['blank']:
-                        messagebox.showwarning("Validation", 
-                            f"Test '{test_name}': Must run BLANK before STANDARD!")
-                        return
-        
-        if not has_calibrations:
-            messagebox.showwarning("Validation", "No calibrations to run!")
-            return
-        
-        # Prepare sequential test configuration
-        slot_numbers = []
-        timings = []
-        iso_list = []
-        shutter_list = []
-        awb_list = []
-        tube_info = []  # Store tube widget references and test info
-        
+        # Prepare tube data
+        tubes_data = []
         for idx, tube in enumerate(tube_widgets, 1):
             test_name = tube['test'].get()
             sample_type = tube['sample'].get()
             
             if test_name and sample_type and sample_type != "Already Calibrated":
-                test_info = get_test_by_name(test_name)
-                
-                slot_numbers.append(idx)
-                timings.append(test_info.get('delay', 0) or 0)
-                iso_list.append(test_info.get('iso', 100.0))
-                shutter_list.append(test_info.get('shutter_speed', 1000))
-                awb_list.append((3.49, 1.475))  # Default AWB values
-                
-                tube_info.append({
-                    'tube': tube,
+                tubes_data.append({
+                    'tube_no': idx,
                     'test_name': test_name,
                     'sample_type': sample_type,
-                    'test_info': test_info
+                    'tube_widget': tube
                 })
         
-        # Load test configuration
-        water_rgb.load_test(
-            slot_numbers=slot_numbers,
-            timings=timings,
-            iso_list=iso_list,
-            shutter_list=shutter_list,
-            awb_list=awb_list
-        )
+        if not tubes_data:
+            messagebox.showwarning("Validation", "No calibrations to run!")
+            return
         
-        # Define callback for when each slot completes
-        def on_rgb_captured(slot_num, rgb_values, timestamp):
-            """Called when RGB capture completes for a slot"""
-            # Find the corresponding tube info
-            slot_idx = slot_numbers.index(slot_num)
-            info = tube_info[slot_idx]
-            
-            tube = info['tube']
-            test_name = info['test_name']
-            sample_type = info['sample_type']
-            test_info = info['test_info']
-            
-            try:
-                water_rgb_vals = test_info['water_rgb']
-                
-                if sample_type == "Blank":
-                    blank_rgb_vals = test_info['blank_rgb']
-                    absorbance = water_rgb.calculate_absorbance(rgb_values, water_rgb_vals, water_rgb_vals)
-                    update_blank_calibration(test_name, rgb_values, absorbance)
-                    tube['result'].config(text=f"✓ Blank: {absorbance:.4f}", fg=SUCCESS)
-                    
-                elif sample_type == "Standard":
-                    blank_rgb_vals = test_info['blank_rgb']
-                    absorbance = water_rgb.calculate_absorbance(rgb_values, water_rgb_vals, blank_rgb_vals)
-                    update_standard_calibration(test_name, rgb_values, absorbance)
-                    tube['result'].config(text=f"✓ Standard: {absorbance:.4f}", fg=SUCCESS)
-                    
-            except Exception as e:
-                tube['result'].config(text=f"✗ Error: {str(e)}", fg=DANGER)
+        # Create executor
+        executor = TestExecutor(panel_type='calibration')
         
-        # Start sequential test
+        # Prepare tests (validates and sorts by delay)
+        success, error = executor.prepare_tests(tubes_data)
+        if not success:
+            messagebox.showerror("Validation Error", error)
+            return
+        
+        # Show execution order
+        execution_order = executor.get_execution_order()
+        order_msg = "Execution Order (sorted by delay):\n\n"
+        for tube_no, test_name, delay in execution_order:
+            order_msg += f"Tube {tube_no}: {test_name} (Delay: {delay}s)\n"
+        
+        if not messagebox.askyesno("Confirm Execution", order_msg + "\nProceed?"):
+            return
+        
+        # Define result callback
+        def on_test_complete(tube_no, test_name, sample_type, result_data, error):
+            """Handle test completion"""
+            # Find tube widget
+            tube_widget = None
+            for data in tubes_data:
+                if data['tube_no'] == tube_no:
+                    tube_widget = data['tube_widget']
+                    break
+            
+            if not tube_widget:
+                return
+            
+            if error:
+                tube_widget['result'].config(text=f"✗ Error: {error}", fg=DANGER)
+            else:
+                if result_data['type'] == 'blank':
+                    abs_val = result_data['absorbance']
+                    tube_widget['result'].config(
+                        text=f"✓ Blank: {abs_val:.4f}", 
+                        fg=SUCCESS
+                    )
+                elif result_data['type'] == 'standard':
+                    abs_val = result_data['absorbance']
+                    tube_widget['result'].config(
+                        text=f"✓ Standard: {abs_val:.4f}", 
+                        fg=SUCCESS
+                    )
+        
+        # Execute
         try:
-            thread = water_rgb.start_test(callback=on_rgb_captured)
+            thread = executor.execute(callback=on_test_complete)
             messagebox.showinfo("Started", 
-                f"Sequential calibration started!\n{len(slot_numbers)} tests will run in order.")
+                f"Sequential calibration started!\n{len(tubes_data)} tests will run in delay order.")
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to start test: {str(e)}")
+            messagebox.showerror("Error", f"Failed to start: {str(e)}")
     
     tk.Button(btn_frame, text="CLEAR ALL", width=15, bg=WARNING,
               fg="white", font=("Arial", 11, "bold"),

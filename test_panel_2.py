@@ -1,8 +1,8 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 import uuid
-from database import get_all_tests, get_test_by_name, check_calibration_status, save_result
-import water_rgb
+from database import get_all_tests, get_test_by_name, check_calibration_status
+from sequential_executor import TestExecutor
 
 # Colors
 BG = "#f3f4f6"
@@ -17,8 +17,8 @@ BTN = "#e5e7eb"
 
 def show_test_panel_2(app_instance):
     """
-    Test Panel 2: For running actual patient samples
-    Uses SEQUENTIAL EXECUTION based on test configuration
+    Test Panel 2: Sample Testing Panel
+    Uses shared sequential execution pipeline
     """
     app_instance.clear_window()
     
@@ -175,132 +175,78 @@ def show_test_panel_2(app_instance):
             tube['result'].config(text='', fg=TEXT)
     
     def run_tests():
-        """Run sample tests sequentially based on test configuration"""
-        has_tests = False
+        """Run sample tests using shared executor"""
         
-        # Validate all tubes first
-        for tube in tube_widgets:
-            test_name = tube['test'].get()
-            sample_type = tube['sample'].get()
-            patient_id = tube['id'].get().strip()
-            
-            if test_name and sample_type:
-                has_tests = True
-                
-                if sample_type == "Not Calibrated":
-                    messagebox.showwarning("Validation", 
-                        f"Test '{test_name}' not calibrated! Run Blank + Standard first.")
-                    return
-                
-                if not patient_id:
-                    messagebox.showwarning("Validation", "Please provide Patient ID!")
-                    return
-        
-        if not has_tests:
-            messagebox.showwarning("Validation", "No tests to run!")
-            return
-        
-        # Prepare sequential test configuration
-        slot_numbers = []
-        timings = []
-        iso_list = []
-        shutter_list = []
-        awb_list = []
-        tube_info = []
-        
+        # Prepare tube data
+        tubes_data = []
         for idx, tube in enumerate(tube_widgets, 1):
             test_name = tube['test'].get()
             sample_type = tube['sample'].get()
             patient_id = tube['id'].get().strip()
             
-            if test_name and sample_type == "Sample" and patient_id:
-                test_info = get_test_by_name(test_name)
-                
-                slot_numbers.append(idx)
-                timings.append(test_info.get('delay', 0) or 0)
-                iso_list.append(test_info.get('iso', 100.0))
-                shutter_list.append(test_info.get('shutter_speed', 1000))
-                awb_list.append((3.49, 1.475))
-                
-                tube_info.append({
-                    'tube': tube,
+            if test_name and sample_type == "Sample":
+                tubes_data.append({
                     'tube_no': idx,
                     'test_name': test_name,
+                    'sample_type': sample_type,
                     'patient_id': patient_id,
-                    'test_info': test_info
+                    'tube_widget': tube,
+                    'panel_id': current_panel_id,
+                    'panel_name': f"Panel {app_instance.current_panel2_idx + 1}"
                 })
         
-        # Load test configuration
-        water_rgb.load_test(
-            slot_numbers=slot_numbers,
-            timings=timings,
-            iso_list=iso_list,
-            shutter_list=shutter_list,
-            awb_list=awb_list
-        )
+        if not tubes_data:
+            messagebox.showwarning("Validation", "No tests to run!")
+            return
         
-        # Define callback for when each slot completes
-        def on_rgb_captured(slot_num, rgb_values, timestamp):
-            """Called when RGB capture completes for a slot"""
-            slot_idx = slot_numbers.index(slot_num)
-            info = tube_info[slot_idx]
-            
-            tube = info['tube']
-            tube_no = info['tube_no']
-            test_name = info['test_name']
-            patient_id = info['patient_id']
-            test_info = info['test_info']
-            
-            try:
-                water_rgb_vals = test_info['water_rgb']
-                blank_rgb_vals = test_info['blank_rgb']
-                
-                # Calculate sample absorbance
-                sample_absorbance = water_rgb.calculate_absorbance(
-                    rgb_values, water_rgb_vals, blank_rgb_vals
-                )
-                
-                # Calculate concentration
-                standard_absorbance = test_info['standard_absorbance']
-                standard_concentration = test_info['std_conc']
-                
-                concentration = water_rgb.calculate_concentration(
-                    sample_absorbance, 
-                    standard_absorbance, 
-                    standard_concentration
-                )
-                
-                # Round to decimal places
-                decimal = test_info.get('decimal', 2)
-                concentration = round(concentration, decimal)
-                
-                unit = test_info.get('unit', '')
-                
-                # Update UI
-                tube['result'].config(text=f"{concentration} {unit}", fg=SUCCESS)
-                
-                # Save to database
-                save_result(
-                    panel_id=current_panel_id,
-                    panel_name=f"Panel {app_instance.current_panel2_idx + 1}",
-                    tube_no=tube_no,
-                    test_name=test_name,
-                    patient_id=patient_id,
-                    sample_type="Sample",
-                    result_value=concentration,
-                    unit=unit
-                )
-                
-            except Exception as e:
-                tube['result'].config(text=f"✗ Error: {str(e)}", fg=DANGER)
+        # Create executor
+        executor = TestExecutor(panel_type='sample')
         
-        # Start sequential test
+        # Prepare tests (validates calibration and sorts by delay)
+        success, error = executor.prepare_tests(tubes_data)
+        if not success:
+            messagebox.showerror("Validation Error", error)
+            return
+        
+        # Show execution order
+        execution_order = executor.get_execution_order()
+        order_msg = "Execution Order (sorted by delay):\n\n"
+        for tube_no, test_name, delay in execution_order:
+            order_msg += f"Tube {tube_no}: {test_name} (Delay: {delay}s)\n"
+        
+        if not messagebox.askyesno("Confirm Execution", order_msg + "\nProceed?"):
+            return
+        
+        # Define result callback
+        def on_test_complete(tube_no, test_name, sample_type, result_data, error):
+            """Handle test completion"""
+            # Find tube widget
+            tube_widget = None
+            for data in tubes_data:
+                if data['tube_no'] == tube_no:
+                    tube_widget = data['tube_widget']
+                    break
+            
+            if not tube_widget:
+                return
+            
+            if error:
+                tube_widget['result'].config(text=f"✗ Error: {error}", fg=DANGER)
+            else:
+                concentration = result_data['concentration']
+                unit = result_data['unit']
+                tube_widget['result'].config(
+                    text=f"{concentration} {unit}", 
+                    fg=SUCCESS
+                )
+        
+        # Execute
         try:
-            thread = water_rgb.start_test(callback=on_rgb_captured)
+            thread = executor.execute(callback=on_test_complete)
             messagebox.showinfo("Started", 
-                f"Sequential sample testing started!\n{len(slot_numbers)} tests will run in order.")
+                f"Sequential sample testing started!\n{len(tubes_data)} tests will run in delay order.")
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to start test: {str(e)}")
+            messagebox.showerror("Error", f"Failed to start: {str(e)}")
     
     tk.Button(btn_frame, text="CLEAR ALL", width=15, bg=WARNING,
               fg="white", font=("Arial", 11, "bold"),
